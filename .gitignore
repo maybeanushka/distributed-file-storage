@@ -33,6 +33,8 @@ htmlcov/
 storage-data/
 storage-node-2/app/chunks/
 storage-node/app/chunks/
+storage-node-2/data/
+storage-node/data/
 
 *.db
 

@@ -9,11 +9,43 @@ from app.models import FileMetadata, StorageNode, FileReplica, FileChunk, ChunkR
 import asyncio
 from contextlib import asynccontextmanager
 import hashlib
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+class StorageNodeUploadError(Exception):
+    """Raised when a storage node fails to store a required chunk replica."""
+
+
+async def _cleanup_stored_chunks(stored_chunks):
+    if not stored_chunks:
+        return
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for node_url, chunk_key in stored_chunks:
+                try:
+                    response = await client.delete(
+                        f"{node_url.rstrip('/')}/chunks/{chunk_key}"
+                    )
+                    response.raise_for_status()
+
+                except Exception:
+                    logger.exception(
+                        "Failed to clean up chunk %s on node %s",
+                        chunk_key,
+                        node_url
+                    )
+
+    except Exception:
+        logger.exception("Failed to initialize cleanup HTTP client")
 
 CHUNK_SIZE = 1024 * 1024
 
 async def health_check_loop():
     while True:
+        db = None
         try:
             db = SessionLocal()
 
@@ -35,10 +67,15 @@ async def health_check_loop():
                         node.status = "inactive"
 
             db.commit()
-            db.close()
 
-        except Exception as e:
-            print("Health check error:", e)
+        except Exception:
+            if db is not None:
+                db.rollback()
+            logger.exception("Health check error")
+
+        finally:
+            if db is not None:
+                db.close()
 
         await asyncio.sleep(10)
 
@@ -66,6 +103,7 @@ async def repair_replica_loop():
                         valid_copies = {}
                         source_content = None
                         expected_checksum = chunk.checksum
+                        checksum_updated = False
 
                         for replica in replicas:
                             node = db.query(StorageNode).filter(
@@ -100,6 +138,7 @@ async def repair_replica_loop():
                                 if expected_checksum is None:
                                     expected_checksum = checksum
                                     chunk.checksum = checksum
+                                    checksum_updated = True
 
                                 valid_copies[node.id] = replica
 
@@ -111,6 +150,18 @@ async def repair_replica_loop():
 
                         if source_content is None:
                             continue
+
+                        if checksum_updated:
+                            chunk_id = chunk.id
+                            try:
+                                db.commit()
+                            except Exception:
+                                db.rollback()
+                                logger.exception(
+                                    "Failed to persist backfilled checksum for chunk %s",
+                                    chunk_id
+                                )
+                                continue
 
                         missing = REPLICATION_FACTOR - len(valid_copies)
 
@@ -206,20 +257,31 @@ def health():
 
 @app.post("/files")
 async def upload_file(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    file_content = await file.read()
     file_id = str(uuid.uuid4())
-
-    nodes = db.query(StorageNode).filter(
-        StorageNode.status == "active"
-    ).all()
-
-    if len(nodes) < 2:
-        return {"error": "At least two active storage nodes are required"}
-
     stored_chunks = []
     chunk_records = []
 
     try:
+        file_content = await file.read()
+
+        nodes = db.query(StorageNode).filter(
+            StorageNode.status == "active"
+        ).all()
+
+        if len(nodes) < 2:
+            raise HTTPException(
+                status_code=503,
+                detail="At least two active storage nodes are required"
+            )
+
+        db.add(FileMetadata(
+            id=file_id,
+            filename=file.filename or "uploaded_file",
+            size=len(file_content),
+            node_id="node-1"
+        ))
+        db.flush()
+
         async with httpx.AsyncClient(timeout=60.0) as client:
             for index, start in enumerate(range(0, len(file_content), CHUNK_SIZE)):
                 chunk_data = file_content[start:start + CHUNK_SIZE]
@@ -251,9 +313,16 @@ async def upload_file(file: UploadFile = File(...), db: Session = Depends(get_db
                     )
 
                     if response.status_code != 200:
-                        raise Exception(
-                            f"Chunk {index} failed on node {node.id}: "
-                            f"{response.status_code} {response.text}"
+                        logger.error(
+                            "Chunk %s upload failed on node %s with status %s: %s",
+                            index,
+                            node.id,
+                            response.status_code,
+                            response.text
+                        )
+                        raise StorageNodeUploadError(
+                            f"Chunk {index} failed on node {node.id} "
+                            f"with status {response.status_code}"
                         )
 
                     db.add(ChunkReplica(
@@ -266,20 +335,15 @@ async def upload_file(file: UploadFile = File(...), db: Session = Depends(get_db
                     successful_replicas += 1
 
                 if successful_replicas < 2:
-                    raise Exception(f"Chunk {index} was not replicated twice")
+                    raise StorageNodeUploadError(
+                        f"Chunk {index} was not replicated twice"
+                    )
 
                 chunk_records.append({
                     "chunk_index": index,
                     "chunk_size": len(chunk_data),
                     "replicas": 2
                 })
-
-        db.add(FileMetadata(
-            id=file_id,
-            filename=file.filename or "uploaded_file",
-            size=len(file_content),
-            node_id=nodes[0].id
-        ))
 
         db.commit()
 
@@ -293,19 +357,28 @@ async def upload_file(file: UploadFile = File(...), db: Session = Depends(get_db
             "chunks": chunk_records
         }
 
-    except Exception as exc:
+    except HTTPException:
         db.rollback()
+        await _cleanup_stored_chunks(stored_chunks)
+        raise
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            for node_url, chunk_key in stored_chunks:
-                try:
-                    await client.delete(
-                        f"{node_url.rstrip('/')}/chunks/{chunk_key}"
-                    )
-                except httpx.HTTPError:
-                    pass
+    except (StorageNodeUploadError, httpx.HTTPError):
+        db.rollback()
+        logger.exception("Storage node error during upload for file_id=%s", file_id)
+        await _cleanup_stored_chunks(stored_chunks)
+        raise HTTPException(
+            status_code=502,
+            detail="Upload failed due to a storage node error"
+        )
 
-        return {"error": f"Upload failed: {str(exc)}"}
+    except Exception:
+        db.rollback()
+        logger.exception("Unexpected error during upload for file_id=%s", file_id)
+        await _cleanup_stored_chunks(stored_chunks)
+        raise HTTPException(
+            status_code=500,
+            detail="Upload failed due to an internal server error"
+        )
 
 
 
