@@ -116,6 +116,14 @@ class _FakeResponse:
         self.content = content
         self.text = text
 
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(
+                f"HTTP {self.status_code}",
+                request=httpx.Request("DELETE", "http://test"),
+                response=httpx.Response(self.status_code),
+            )
+
 
 def _make_node(node_id, url, status="active"):
     return types.SimpleNamespace(id=node_id, url=url, status=status)
@@ -189,7 +197,7 @@ class CoordinatorReliabilityTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(
             resp.json(),
-            {"detail": "At least two active storage nodes are required"},
+            {"detail": "At least 2 active storage nodes are required"},
         )
         db.add.assert_not_called()
         db.flush.assert_not_called()
@@ -328,7 +336,21 @@ class CoordinatorReliabilityTests(unittest.TestCase):
         db.flush.side_effect = RuntimeError("postgres password mismatch")
         self._override_db(db)
 
-        with mock.patch.object(self.mod.logger, "exception") as log_exc:
+        async def ok_post(url, **kwargs):
+            return _FakeResponse(status_code=200)
+
+        async def ok_delete(url, **kwargs):
+            return _FakeResponse(status_code=200)
+
+        with mock.patch.object(
+            self.mod.httpx,
+            "AsyncClient",
+            side_effect=lambda **kw: _FakeAsyncClient(
+                post_handler=ok_post,
+                delete_handler=ok_delete,
+                **kw,
+            ),
+        ), mock.patch.object(self.mod.logger, "exception") as log_exc:
             resp = self.client.post(
                 "/files",
                 files={"file": ("hello.txt", b"data", "text/plain")},
@@ -349,10 +371,25 @@ class CoordinatorReliabilityTests(unittest.TestCase):
         db.flush.side_effect = HTTPException(status_code=418, detail="custom upstream state")
         self._override_db(db)
 
-        resp = self.client.post(
-            "/files",
-            files={"file": ("hello.txt", b"data", "text/plain")},
-        )
+        async def ok_post(url, **kwargs):
+            return _FakeResponse(status_code=200)
+
+        async def ok_delete(url, **kwargs):
+            return _FakeResponse(status_code=200)
+
+        with mock.patch.object(
+            self.mod.httpx,
+            "AsyncClient",
+            side_effect=lambda **kw: _FakeAsyncClient(
+                post_handler=ok_post,
+                delete_handler=ok_delete,
+                **kw,
+            ),
+        ):
+            resp = self.client.post(
+                "/files",
+                files={"file": ("hello.txt", b"data", "text/plain")},
+            )
 
         self.assertEqual(resp.status_code, 418)
         self.assertEqual(resp.json(), {"detail": "custom upstream state"})
@@ -449,21 +486,19 @@ class CoordinatorReliabilityTests(unittest.TestCase):
 
         db.close.assert_called_once()
 
-    def _build_repair_db(self, active_nodes, chunks, replicas, nodes_by_id):
+    def _build_repair_snapshot_db(self, active_nodes, chunks, replicas):
         db = mock.MagicMock()
 
         def query_side_effect(model):
             if model is self.mod.StorageNode:
-                # First call loads active_nodes; per-replica calls use .first()
-                q = _FakeQuery(all_result=active_nodes)
-
-                def _first():
-                    return nodes_by_id.pop(0) if nodes_by_id else None
-
-                q.first = _first
-                return q
+                return _FakeQuery(all_result=active_nodes)
+            if model is self.mod.FileMetadata:
+                return _FakeQuery(all_result=[], first_result=None)
             if model is self.mod.FileChunk:
-                return _FakeQuery(all_result=chunks)
+                q = _FakeQuery(all_result=chunks, first_result=chunks[0] if chunks else None)
+                q.order_by = lambda *a, **kw: q
+                q.limit = lambda *a, **kw: q
+                return q
             if model is self.mod.ChunkReplica:
                 return _FakeQuery(all_result=replicas, first_result=None)
             raise AssertionError(f"Unexpected model query: {model}")
@@ -485,9 +520,13 @@ class CoordinatorReliabilityTests(unittest.TestCase):
         )
         rep1 = types.SimpleNamespace(chunk_id="c1", node_id="node-1", chunk_key="f1_0")
         rep2 = types.SimpleNamespace(chunk_id="c1", node_id="node-2", chunk_key="f1_0")
-        db = self._build_repair_db([node1, node2], [chunk], [rep1, rep2], [node1, node2])
+        db = self._build_repair_snapshot_db([node1, node2], [chunk], [rep1, rep2])
 
         async def get_handler(url, **kwargs):
+            if url.endswith("/chunks"):
+                r = _FakeResponse(status_code=200)
+                r.json = lambda: {"chunks": [{"chunk_id": "f1_0", "size": len(payload)}]}
+                return r
             return _FakeResponse(status_code=200, content=payload)
 
         async def stop_sleep(_seconds):
@@ -505,7 +544,7 @@ class CoordinatorReliabilityTests(unittest.TestCase):
         self.assertEqual(chunk.checksum, expected_sha)
         db.commit.assert_called_once()
         db.rollback.assert_not_called()
-        db.close.assert_called_once()
+        self.assertEqual(db.close.call_count, 3)  # advisory lock + snapshot + checksum backfill
 
     def test_repair_loop_persists_backfilled_checksum_even_if_repair_post_fails(self):
         payload = b"single-good-copy"
@@ -520,20 +559,23 @@ class CoordinatorReliabilityTests(unittest.TestCase):
             checksum=None,
         )
         rep1 = types.SimpleNamespace(chunk_id="c1", node_id="node-1", chunk_key="f1_0")
-        db = self._build_repair_db([node1, node2], [chunk], [rep1], [node1])
+        db = self._build_repair_snapshot_db([node1, node2], [chunk], [rep1])
 
         events = []
 
         def record_commit():
             events.append(("commit", chunk.checksum))
 
-        def record_rollback():
-            events.append(("rollback", chunk.checksum))
-
         db.commit.side_effect = record_commit
-        db.rollback.side_effect = record_rollback
 
         async def get_handler(url, **kwargs):
+            if url.endswith("/chunks"):
+                r = _FakeResponse(status_code=200)
+                if "node-1" in url:
+                    r.json = lambda: {"chunks": [{"chunk_id": "f1_0", "size": len(payload)}]}
+                else:
+                    r.json = lambda: {"chunks": []}
+                return r
             return _FakeResponse(status_code=200, content=payload)
 
         async def post_handler(url, **kwargs):
@@ -561,10 +603,9 @@ class CoordinatorReliabilityTests(unittest.TestCase):
             [
                 ("commit", expected_sha),
                 ("post", expected_sha),
-                ("rollback", expected_sha),
             ],
         )
-        db.close.assert_called_once()
+        self.assertEqual(db.close.call_count, 3)  # advisory lock + snapshot + checksum backfill
 
     def test_repair_loop_skips_extra_commit_when_checksum_already_set_and_healthy(self):
         payload = b"already-verified"
@@ -580,10 +621,14 @@ class CoordinatorReliabilityTests(unittest.TestCase):
         )
         rep1 = types.SimpleNamespace(chunk_id="c1", node_id="node-1", chunk_key="f1_0")
         rep2 = types.SimpleNamespace(chunk_id="c1", node_id="node-2", chunk_key="f1_0")
-        db = self._build_repair_db([node1, node2], [chunk], [rep1, rep2], [node1, node2])
+        db = self._build_repair_snapshot_db([node1, node2], [chunk], [rep1, rep2])
 
         async def get_handler(url, **kwargs):
-            return _FakeResponse(status_code=200, content=payload)
+            if url.endswith("/chunks"):
+                r = _FakeResponse(status_code=200)
+                r.json = lambda: {"chunks": [{"chunk_id": "f1_0", "size": len(payload)}]}
+                return r
+            raise AssertionError("Metadata-first repair must not download healthy chunks")
 
         async def stop_sleep(_seconds):
             raise _StopLoop()
@@ -599,7 +644,7 @@ class CoordinatorReliabilityTests(unittest.TestCase):
 
         db.commit.assert_not_called()
         db.rollback.assert_not_called()
-        db.close.assert_called_once()
+        self.assertEqual(db.close.call_count, 2)  # advisory lock + snapshot
 
     def test_repair_loop_handles_checksum_commit_failure_cleanly(self):
         payload = b"needs-backfill"
@@ -613,10 +658,17 @@ class CoordinatorReliabilityTests(unittest.TestCase):
             checksum=None,
         )
         rep1 = types.SimpleNamespace(chunk_id="c1", node_id="node-1", chunk_key="f1_0")
-        db = self._build_repair_db([node1, node2], [chunk], [rep1], [node1])
+        db = self._build_repair_snapshot_db([node1, node2], [chunk], [rep1])
         db.commit.side_effect = RuntimeError("db write error")
 
         async def get_handler(url, **kwargs):
+            if url.endswith("/chunks"):
+                r = _FakeResponse(status_code=200)
+                if "node-1" in url:
+                    r.json = lambda: {"chunks": [{"chunk_id": "f1_0", "size": len(payload)}]}
+                else:
+                    r.json = lambda: {"chunks": []}
+                return r
             return _FakeResponse(status_code=200, content=payload)
 
         async def post_handler(url, **kwargs):
@@ -640,7 +692,7 @@ class CoordinatorReliabilityTests(unittest.TestCase):
                 asyncio.run(self.mod.repair_replica_loop())
 
         db.rollback.assert_called_once()
-        db.close.assert_called_once()
+        self.assertEqual(db.close.call_count, 3)  # advisory lock + snapshot + failed checksum commit
         log_exc.assert_called_once()
 
     def test_upload_active_node_query_error_returns_500_sanitized(self):

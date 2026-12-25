@@ -1,0 +1,155 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env.docker}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.docker}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in .env.docker}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - distributedfs
+
+  storage-node-1:
+    build:
+      context: ./storage-node
+      dockerfile: Dockerfile
+    image: distributedfs-storage-node:local
+    restart: unless-stopped
+    environment:
+      NODE_ID: node-1
+      CHUNK_DIR: /data/chunks
+      PORT: "9001"
+      MAX_CHUNK_BYTES: ${MAX_CHUNK_BYTES:-2097152}
+      INTERNAL_AUTH_REQUIRED: "true"
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?INTERNAL_API_TOKEN must be set in .env.docker}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "9001"]
+    volumes:
+      - node1_chunks:/data/chunks
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:9001/health/ready', timeout=3); sys.exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - distributedfs
+
+  storage-node-2:
+    build:
+      context: ./storage-node
+      dockerfile: Dockerfile
+    image: distributedfs-storage-node:local
+    restart: unless-stopped
+    environment:
+      NODE_ID: node-2
+      CHUNK_DIR: /data/chunks
+      PORT: "9002"
+      MAX_CHUNK_BYTES: ${MAX_CHUNK_BYTES:-2097152}
+      INTERNAL_AUTH_REQUIRED: "true"
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?INTERNAL_API_TOKEN must be set in .env.docker}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "9002"]
+    volumes:
+      - node2_chunks:/data/chunks
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:9002/health/ready', timeout=3); sys.exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - distributedfs
+
+  migrate:
+    build:
+      context: ./coordinator
+      dockerfile: Dockerfile
+    image: distributedfs-coordinator:local
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:?POSTGRES_USER must be set in .env.docker}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.docker}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set in .env.docker}
+      SEED_NODE_1_URL: http://storage-node-1:9001
+      SEED_NODE_2_URL: http://storage-node-2:9002
+    command: ["sh", "-c", "alembic upgrade head && python seed_nodes.py"]
+    healthcheck:
+      disable: true
+    networks:
+      - distributedfs
+
+  coordinator:
+    build:
+      context: ./coordinator
+      dockerfile: Dockerfile
+    image: distributedfs-coordinator:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      storage-node-1:
+        condition: service_healthy
+      storage-node-2:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:?POSTGRES_USER must be set in .env.docker}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.docker}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set in .env.docker}
+      INTERNAL_AUTH_REQUIRED: "true"
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?INTERNAL_API_TOKEN must be set in .env.docker}
+      MAX_FILE_SIZE: ${MAX_FILE_SIZE:-524288000}
+      REPLICATION_FACTOR: ${REPLICATION_FACTOR:-2}
+      REPAIR_INTERVAL: ${REPAIR_INTERVAL:-15}
+      REPAIR_MAX_CHUNKS_PER_CYCLE: ${REPAIR_MAX_CHUNKS_PER_CYCLE:-500}
+      ORPHAN_GC_ENABLED: "false"
+      ORPHAN_GC_DRY_RUN: "true"
+      ORPHAN_GC_GRACE_SECONDS: ${ORPHAN_GC_GRACE_SECONDS:-3600}
+      ORPHAN_GC_INTERVAL_SECONDS: ${ORPHAN_GC_INTERVAL_SECONDS:-3600}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3); sys.exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - distributedfs
+
+volumes:
+  pgdata:
+  node1_chunks:
+  node2_chunks:
+
+networks:
+  distributedfs:
+    driver: bridge

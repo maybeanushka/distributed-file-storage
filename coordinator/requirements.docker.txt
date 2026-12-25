@@ -1,0 +1,11 @@
+# Minimal verified runtime dependencies for the DistributedFS coordinator image.
+# Original coordinator/requirements.txt is intentionally kept unchanged.
+alembic==1.20.1
+fastapi==0.168.1
+httpx==0.29.0
+psycopg2-binary==2.9.13
+pydantic==2.14.4
+python-dotenv==1.2.4
+python-multipart==0.0.34
+SQLAlchemy==2.1.10
+uvicorn==0.57.0

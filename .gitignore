@@ -10,6 +10,7 @@ env/
 .env
 .env.*
 !.env.example
+!.env.docker.example
 
 # Node
 node_modules/
@@ -37,7 +38,10 @@ storage-node-2/data/
 storage-node/data/
 
 *.db
+*.dump
 
 # Logs
 *.log
+
+plan.md
 

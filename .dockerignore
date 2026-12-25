@@ -1,0 +1,51 @@
+# Version control & editor metadata
+.git
+.gitignore
+.vscode
+.idea
+
+# Python caches & virtual environments
+__pycache__
+**/__pycache__
+*.py[cod]
+*.pyo
+.venv
+venv
+env
+.pytest_cache
+.mypy_cache
+.coverage
+htmlcov
+
+# Environment files & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Database backups & local DB files
+*.dump
+*.db
+*.sqlite
+*.sqlite3
+
+# Frontend & Node artifacts
+frontend
+node_modules
+.next
+out
+
+# Tests, docs & local scripts
+tests
+plan.md
+README.md
+*.ps1
+*.log
+
+# Existing local storage data & chunks (never copy into build context)
+storage-data
+storage-node/app/chunks
+storage-node/data
+storage-node-2
+storage-node-2/app/chunks
+storage-node-2/data

@@ -110,6 +110,7 @@ class StorageNodeContractTests(unittest.TestCase):
         self.assertTrue((dir1 / chunk_id).is_file())
 
         _, client2, dir2 = self._make_env("node-2", NODE_CONFIGS[1][1])
+        dir2.mkdir(parents=True, exist_ok=True)
         self.assertNotEqual(dir1, dir2)
         self.assertEqual(client2.get(f"/chunks/{chunk_id}").status_code, 404)
         self.assertEqual(client2.get("/health").json()["node_id"], "node-2")
@@ -438,6 +439,12 @@ class StorageNodeContractTests(unittest.TestCase):
             with self.subTest(node=label):
                 module, client, chunk_dir = self._make_env(label, base_env)
 
+                # Missing directory is not ready (does not auto-create during probe)
+                missing = client.get("/health")
+                self.assertEqual(missing.status_code, 503)
+                self.assertFalse(chunk_dir.exists())
+
+                chunk_dir.mkdir(parents=True, exist_ok=True)
                 ok = client.get("/health")
                 self.assertEqual(ok.status_code, 200)
                 self.assertEqual(ok.json()["status"], "healthy")
