@@ -1,4 +1,5 @@
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Depends
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -1620,13 +1621,72 @@ app.state.orphan_gc_grace_seconds = _parse_non_negative_int_env(
 app.state.orphan_gc_interval_seconds = _parse_positive_int_env(
     "ORPHAN_GC_INTERVAL_SECONDS", DEFAULT_ORPHAN_GC_INTERVAL_SECONDS
 )
+DEFAULT_CORS_ORIGINS = (
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+)
+
+
+def _parse_cors_origins() -> list[str]:
+    raw = os.getenv("CORS_ORIGINS")
+    if raw is None or not raw.strip():
+        return list(DEFAULT_CORS_ORIGINS)
+
+    origins: list[str] = []
+    seen: set[str] = set()
+    for item in raw.split(","):
+        cleaned = item.strip().rstrip("/")
+        if not cleaned:
+            continue
+        if cleaned == "*":
+            raise ValueError("CORS_ORIGINS must not contain wildcard '*'")
+        parsed = urlparse(cleaned)
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("CORS origins must not contain credentials")
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Invalid CORS origin: {cleaned}")
+        if parsed.path or parsed.params or parsed.query or parsed.fragment:
+            raise ValueError(
+                f"CORS origin must not contain a path, query, or fragment: {cleaned}"
+            )
+        normalized = f"{parsed.scheme}://{parsed.netloc.lower()}"
+        if normalized not in seen:
+            seen.add(normalized)
+            origins.append(normalized)
+
+    return origins or list(DEFAULT_CORS_ORIGINS)
+
+
+def _format_iso_timestamp(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    else:
+        value = value.astimezone(timezone.utc)
+    return value.isoformat().replace("+00:00", "Z")
+
+
 _auth_required, _auth_token = _parse_internal_auth_config()
 _configured_secret_for_redaction = _auth_token
 app.state.internal_auth_required = _auth_required
 app.state.internal_api_token = _auth_token
+_cors_origins = _parse_cors_origins()
+app.state.cors_origins = _cors_origins
 app.add_middleware(UploadRequestSizeLimitMiddleware)
+# Placed outside UploadRequestSizeLimitMiddleware so early 413/400 rejections
+# still carry CORS headers, and inside RequestContextMiddleware so preflight
+# and CORS responses still receive X-Request-ID.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Request-ID"],
+    expose_headers=["Content-Disposition", "X-Request-ID"],
+)
 # Registered last so it runs outermost and attaches X-Request-ID even on
-# early 413/400 middleware rejections.
+# early 413/400 middleware rejections and CORS preflight responses.
 app.add_middleware(RequestContextMiddleware)
 
 @app.get("/")
@@ -2525,6 +2585,7 @@ def list_files(db: Session = Depends(get_db)):
             "filename": file.filename,
             "size": file.size,
             "node_id": file.node_id,
+            "uploaded_at": _format_iso_timestamp(getattr(file, "uploaded_at", None)),
         }
         for file in files
         if getattr(file, "status", "active") == "active"
