@@ -81,6 +81,38 @@ services:
     networks:
       - distributedfs
 
+  storage-node-3:
+    build:
+      context: ./storage-node
+      dockerfile: Dockerfile
+    image: distributedfs-storage-node:local
+    restart: unless-stopped
+    environment:
+      NODE_ID: node-3
+      CHUNK_DIR: /data/chunks
+      PORT: "9003"
+      MAX_CHUNK_BYTES: ${MAX_CHUNK_BYTES:-2097152}
+      INTERNAL_AUTH_REQUIRED: "true"
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?INTERNAL_API_TOKEN must be set in .env.docker}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "9003"]
+    volumes:
+      - node3_chunks:/data/chunks
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:9003/health/ready', timeout=3); sys.exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - distributedfs
+
   migrate:
     build:
       context: ./coordinator
@@ -94,6 +126,7 @@ services:
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:?POSTGRES_USER must be set in .env.docker}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.docker}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set in .env.docker}
       SEED_NODE_1_URL: http://storage-node-1:9001
       SEED_NODE_2_URL: http://storage-node-2:9002
+      SEED_NODE_3_URL: http://storage-node-3:9003
     command: ["sh", "-c", "alembic upgrade head && python seed_nodes.py"]
     healthcheck:
       disable: true
@@ -115,6 +148,8 @@ services:
         condition: service_healthy
       storage-node-2:
         condition: service_healthy
+      storage-node-3:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8000:8000"
     environment:
@@ -125,6 +160,7 @@ services:
       REPLICATION_FACTOR: ${REPLICATION_FACTOR:-2}
       REPAIR_INTERVAL: ${REPAIR_INTERVAL:-15}
       REPAIR_MAX_CHUNKS_PER_CYCLE: ${REPAIR_MAX_CHUNKS_PER_CYCLE:-500}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       ORPHAN_GC_ENABLED: "false"
       ORPHAN_GC_DRY_RUN: "true"
       ORPHAN_GC_GRACE_SECONDS: ${ORPHAN_GC_GRACE_SECONDS:-3600}
@@ -149,6 +185,7 @@ volumes:
   pgdata:
   node1_chunks:
   node2_chunks:
+  node3_chunks:
 
 networks:
   distributedfs:

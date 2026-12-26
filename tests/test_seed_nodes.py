@@ -70,7 +70,11 @@ class SeedNodesTests(unittest.TestCase):
         self.mod = load_seed_module()
 
     def test_default_localhost_urls(self):
-        clean = {k: v for k, v in os.environ.items() if k not in ("SEED_NODE_1_URL", "SEED_NODE_2_URL")}
+        clean = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("SEED_NODE_1_URL", "SEED_NODE_2_URL", "SEED_NODE_3_URL")
+        }
         with mock.patch.dict(os.environ, clean, clear=True):
             specs = self.mod.get_seed_node_specs()
         self.assertEqual(
@@ -203,6 +207,95 @@ class SeedNodesTests(unittest.TestCase):
         )
         self.assertEqual(session.rollbacks, 1)
         self.assertEqual(len(res["conflicts"]), 1)
+
+    def test_optional_third_node_unset_or_empty_preserves_two_nodes(self):
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("SEED_NODE_1_URL", "SEED_NODE_2_URL", "SEED_NODE_3_URL")
+        }
+        expected_two = [
+            ("node-1", "http://127.0.0.1:9001"),
+            ("node-2", "http://127.0.0.1:9002"),
+        ]
+        for value in (None, "", "   "):
+            with self.subTest(seed_node_3_url=value):
+                env = dict(base_env)
+                if value is not None:
+                    env["SEED_NODE_3_URL"] = value
+                with mock.patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(self.mod.get_seed_node_specs(), expected_two)
+
+    def test_optional_third_node_configured_and_distinct_validation(self):
+        env = {
+            "SEED_NODE_1_URL": "http://storage-node-1:9001/",
+            "SEED_NODE_2_URL": "http://storage-node-2:9002/",
+            "SEED_NODE_3_URL": " http://storage-node-3:9003/ ",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            specs = self.mod.get_seed_node_specs()
+        self.assertEqual(
+            specs,
+            [
+                ("node-1", "http://storage-node-1:9001"),
+                ("node-2", "http://storage-node-2:9002"),
+                ("node-3", "http://storage-node-3:9003"),
+            ],
+        )
+
+        # Duplicate matching node-1 rejected
+        with mock.patch.dict(
+            os.environ,
+            {**env, "SEED_NODE_3_URL": "http://storage-node-1:9001"},
+            clear=False,
+        ):
+            with self.assertRaises(ValueError):
+                self.mod.get_seed_node_specs()
+
+        # Duplicate matching node-2 rejected
+        with mock.patch.dict(
+            os.environ,
+            {**env, "SEED_NODE_3_URL": "http://storage-node-2:9002"},
+            clear=False,
+        ):
+            with self.assertRaises(ValueError):
+                self.mod.get_seed_node_specs()
+
+        # Invalid URL rejected
+        with mock.patch.dict(
+            os.environ,
+            {**env, "SEED_NODE_3_URL": "http://storage-node-3:9003/api"},
+            clear=False,
+        ):
+            with self.assertRaises(ValueError):
+                self.mod.get_seed_node_specs()
+
+    def test_three_node_seed_creates_node_3_and_is_idempotent(self):
+        session = _FakeSession()
+        specs = [
+            ("node-1", "http://storage-node-1:9001"),
+            ("node-2", "http://storage-node-2:9002"),
+            ("node-3", "http://storage-node-3:9003"),
+        ]
+
+        first = self.mod.seed_nodes(session=session, node_specs=specs, node_model=_FakeNode)
+        self.assertEqual(
+            first,
+            {"created": ["node-1", "node-2", "node-3"], "unchanged": [], "conflicts": []},
+        )
+        self.assertEqual(len(session.nodes), 3)
+        self.assertEqual(session.nodes[2].id, "node-3")
+        self.assertEqual(session.nodes[2].url, "http://storage-node-3:9003")
+        self.assertEqual(session.nodes[2].status, "active")
+
+        commits_after_first = session.commits
+        second = self.mod.seed_nodes(session=session, node_specs=specs, node_model=_FakeNode)
+        self.assertEqual(
+            second,
+            {"created": [], "unchanged": ["node-1", "node-2", "node-3"], "conflicts": []},
+        )
+        self.assertEqual(len(session.nodes), 3)
+        self.assertEqual(session.commits, commits_after_first)
 
     def test_main_returns_nonzero_on_conflict(self):
         with mock.patch.object(

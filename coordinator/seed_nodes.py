@@ -34,12 +34,26 @@ def get_seed_node_specs() -> list[tuple[str, str]]:
         os.getenv("SEED_NODE_2_URL", DEFAULT_NODE_2_URL),
         "SEED_NODE_2_URL",
     )
-    if node1_url == node2_url:
-        raise ValueError("SEED_NODE_1_URL and SEED_NODE_2_URL must be distinct URLs")
-    return [
+    specs: list[tuple[str, str]] = [
         ("node-1", node1_url),
         ("node-2", node2_url),
     ]
+
+    raw_node3_url = os.getenv("SEED_NODE_3_URL")
+    if raw_node3_url is not None and raw_node3_url.strip():
+        node3_url = _normalize_url(raw_node3_url, "SEED_NODE_3_URL")
+        specs.append(("node-3", node3_url))
+
+    seen_urls: dict[str, str] = {}
+    for node_id, url in specs:
+        existing_id = seen_urls.get(url)
+        if existing_id is not None:
+            raise ValueError(
+                f"Seed URLs for {existing_id} and {node_id} must be distinct URLs"
+            )
+        seen_urls[url] = node_id
+
+    return specs
 
 
 def seed_nodes(
